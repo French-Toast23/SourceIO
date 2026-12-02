@@ -310,6 +310,29 @@ class UEFNMaterialMapper:
         if base_tex:
             conv = self.texture_converter.convert_texture(str(base_tex), "diffuse")
             if conv:
+                detail_tex = vmt.get("$detail")
+                if detail_tex and hasattr(self.texture_converter, "composite_detail_texture"):
+                    try:
+                        d_scale = float(vmt.get_float("$detailscale", 4.0))
+                    except (TypeError, ValueError):
+                        d_scale = 4.0
+                    try:
+                        d_mode = int(vmt.get_int("$detailblendmode", 0))
+                    except (TypeError, ValueError):
+                        d_mode = 0
+                    try:
+                        d_factor = float(vmt.get_float("$detailblendfactor", 1.0))
+                    except (TypeError, ValueError):
+                        d_factor = 1.0
+                    det_conv = self.texture_converter.composite_detail_texture(
+                        conv,
+                        str(detail_tex),
+                        detail_scale=d_scale,
+                        detail_blend_mode=d_mode,
+                        detail_blend_factor=d_factor,
+                    )
+                    if det_conv:
+                        conv = det_conv
                 spec.textures["BaseColorTexture"] = conv.output_path.stem
                 if is_decal and getattr(conv, "has_soft_alpha", False):
                     spec.master_material_name = "M_Master_Decal_Soft"

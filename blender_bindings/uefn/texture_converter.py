@@ -109,6 +109,45 @@ def _resize_rgba_uint8(pixels: np.ndarray, target_w: int, target_h: int) -> np.n
     return np.clip(interp, 0, 255).astype(np.uint8)
 
 
+def apply_detail_composite(
+    base_pixels: np.ndarray,
+    detail_pixels: np.ndarray,
+    detail_scale: float = 4.0,
+    detail_blend_mode: int = 0,
+    detail_blend_factor: float = 1.0,
+) -> np.ndarray:
+    """
+    Composite a Source 1 $detail overlay over an (H, W, 4) uint8 RGBA diffuse texture.
+    Rounds scale to >=1 integer tile count so repeating surfaces stay seamless at UV boundaries.
+    """
+    bh, bw = int(base_pixels.shape[0]), int(base_pixels.shape[1])
+    if bh <= 0 or bw <= 0:
+        return base_pixels
+
+    scale = max(1, int(round(float(detail_scale))))
+    tile_w = max(1, bw // scale)
+    tile_h = max(1, bh // scale)
+    det_tile = _resize_rgba_uint8(detail_pixels, tile_w, tile_h)[:, :, :3].astype(np.float32) / 255.0
+
+    reps_y = (bh + tile_h - 1) // tile_h
+    reps_x = (bw + tile_w - 1) // tile_w
+    det_tiled = np.tile(det_tile, (reps_y, reps_x, 1))[:bh, :bw, :]
+
+    factor = float(np.clip(detail_blend_factor, 0.0, 1.0))
+    out = base_pixels.copy()
+    rgb = out[:, :, :3].astype(np.float32) / 255.0
+
+    if int(detail_blend_mode) == 0:
+        # Source Mod2X detail blend: base * lerp(1.0, 2.0 * detail, factor)
+        mult = 1.0 + factor * (2.0 * det_tiled - 1.0)
+        blended = np.clip(rgb * mult, 0.0, 1.0)
+    else:
+        blended = np.clip(rgb * (1.0 - factor) + (rgb * (2.0 * det_tiled)) * factor, 0.0, 1.0)
+
+    out[:, :, :3] = np.clip(blended * 255.0, 0.0, 255.0).astype(np.uint8)
+    return out
+
+
 def _save_tga_rgba(pixels: np.ndarray, out_file: Path) -> None:
     """Write uncompressed 32-bit top-down BGRA TGA file without external dependencies."""
     h, w, _ = pixels.shape
@@ -400,3 +439,93 @@ class UEFNTextureConverter:
         except Exception as e:
             logger.warn(f"Failed saving alpha selfillum mask from {source_png_path}: {e}")
             return None
+
+    def composite_detail_texture(
+        self,
+        base_result: TextureConversionResult,
+        detail_vtf_rel: str,
+        detail_scale: float = 4.0,
+        detail_blend_mode: int = 0,
+        detail_blend_factor: float = 1.0,
+    ) -> Optional[TextureConversionResult]:
+        """Bake a Source $detail VTF texture onto an already-converted diffuse texture."""
+        clean_det = detail_vtf_rel.strip().replace("\\", "/").lower().lstrip("/")
+        if clean_det.endswith(".vmt"):
+            clean_det = clean_det[:-4]
+        if not clean_det.endswith(".vtf"):
+            clean_det += ".vtf"
+        if not clean_det.startswith("materials/"):
+            clean_det = "materials/" + clean_det
+
+        scale_int = max(1, int(round(float(detail_scale))))
+        cache_key = (
+            f"detail:{base_result.source_path}:{clean_det}:"
+            f"s={scale_int}:m={int(detail_blend_mode)}:f={round(float(detail_blend_factor), 3)}"
+        )
+        if cache_key in self.converted_cache:
+            return self.converted_cache[cache_key]
+
+        file_buf = self.content_manager.find_file(TinyPath(clean_det))
+        if not file_buf:
+            return None
+
+        try:
+            det_data, dh, dw = vtf_load_texture(file_buf)
+        except Exception as e:
+            logger.warn(f"Failed decoding $detail VTF {clean_det}: {e}")
+            return None
+
+        if det_data is None or dw == 0 or dh == 0:
+            return None
+
+        det_arr = det_data.reshape(dh, dw, 4)
+        if det_arr.dtype != np.uint8:
+            det_pixels = np.clip(det_arr * 255.0, 0, 255).astype(np.uint8)
+        else:
+            det_pixels = det_arr
+
+        if not base_result.output_path.exists() or not HAS_PIL:
+            return None
+
+        try:
+            with _PILImage.open(base_result.output_path) as im:
+                base_pixels = np.array(im.convert("RGBA"), dtype=np.uint8)
+        except Exception as e:
+            logger.warn(f"Failed reading base texture {base_result.output_path} for $detail composite: {e}")
+            return None
+
+        composited = apply_detail_composite(
+            base_pixels,
+            det_pixels,
+            detail_scale=detail_scale,
+            detail_blend_mode=detail_blend_mode,
+            detail_blend_factor=detail_blend_factor,
+        )
+
+        # Preserve suffix while distinguishing composited variants cleanly within UEFN name limits
+        stem = sanitize_ue_name(
+            f"{base_result.output_path.stem[:-2]}_dt_{Path(clean_det).stem}_{scale_int}",
+            prefix="",
+            max_length=56,
+        )
+        out_file = self.output_dir / f"{stem}_D.png"
+        bh, bw = int(composited.shape[0]), int(composited.shape[1])
+        try:
+            pylib_save_png(np.ascontiguousarray(composited).tobytes(), bw, bh, 4, str(out_file))
+        except Exception as e:
+            logger.warn(f"Failed saving $detail composited texture {out_file}: {e}")
+            return None
+
+        res = TextureConversionResult(
+            source_path=f"{base_result.source_path}+{clean_det}",
+            output_path=out_file,
+            texture_type="diffuse",
+            original_size=(bw, bh),
+            final_size=(bw, bh),
+            was_downscaled=base_result.was_downscaled,
+            is_srgb=True,
+            has_alpha=base_result.has_alpha,
+            has_soft_alpha=base_result.has_soft_alpha,
+        )
+        self.converted_cache[cache_key] = res
+        return res

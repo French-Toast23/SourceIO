@@ -18,7 +18,10 @@ from __future__ import annotations
 import io
 from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 from typing import Any, Optional
 import wave
 
@@ -245,41 +248,28 @@ class UEFNAudioExporter:
             return list(self.soundscapes[clean_ref]), None
         return [clean_ref], None
 
-    def extract_and_convert_sound(self, sound_ref: str) -> Optional[Path]:
-        """
-        Resolve a sound event, soundscape, or direct wave path, extract it from VPKs/PakFile,
-        validate/convert to uncompressed 16-bit PCM WAV, and check size budgets.
-        """
-        clean_ref = SOUND_PREFIX_RE.sub("", sound_ref).replace("\\", "/").strip().lower()
-        if not clean_ref:
+    def _extract_single_wave(self, wave_path: str, sound_ref: str) -> Optional[Path]:
+        clean_w = SOUND_PREFIX_RE.sub("", wave_path).replace("\\", "/").strip()
+        if not clean_w:
             return None
+        if not clean_w.startswith("sound/"):
+            clean_w = "sound/" + clean_w
 
-        if clean_ref in self.converted_audio:
-            return self.converted_audio[clean_ref]
+        cache_k = clean_w.lower()
+        if cache_k in self.converted_audio:
+            return self.converted_audio[cache_k]
 
-        waves, _ = self.resolve_sound_waves(clean_ref)
-        if not waves:
-            msg = f"Sound event '{sound_ref}' has no wave entries."
-            if sound_ref not in self.missing_audio:
-                self.missing_audio.append(sound_ref)
-            self.warnings.append(msg)
-            return None
-
-        wave_path = waves[0]
-        if not wave_path.startswith("sound/"):
-            wave_path = "sound/" + wave_path
-
-        file_buf = self.content_manager.find_file(TinyPath(wave_path))
+        file_buf = self.content_manager.find_file(TinyPath(clean_w))
         if not file_buf:
-            msg = f"Audio file not found in search paths: {wave_path} (ref: {sound_ref})"
+            msg = f"Audio file not found in search paths: {clean_w} (ref: {sound_ref})"
             logger.warn(msg)
-            if wave_path not in self.missing_audio:
-                self.missing_audio.append(wave_path)
+            if clean_w not in self.missing_audio:
+                self.missing_audio.append(clean_w)
             self.warnings.append(msg)
             return None
 
         data = file_buf.read(-1)
-        out_name = sanitize_ue_name(wave_path, prefix="S_") + ".wav"
+        out_name = sanitize_ue_name(clean_w, prefix="S_") + ".wav"
         out_wav_path = self.output_dir / out_name
 
         try:
@@ -306,13 +296,30 @@ class UEFNAudioExporter:
                         wf.writeframes(decoded.samples.tobytes())
                     pcm_written = True
                 except Exception as conv_err:
-                    # Fallback write raw data with explicit warning if non-PCM (e.g. ADPCM WAV)
-                    with open(out_wav_path, "wb") as f:
-                        f.write(data)
-                    self.warnings.append(
-                        f"Audio '{wave_path}' could not be transcoded to 16-bit PCM ({conv_err}); "
-                        "written raw — verify format before UEFN import."
-                    )
+                    ffmpeg_exe = shutil.which("ffmpeg")
+                    if ffmpeg_exe:
+                        try:
+                            with tempfile.NamedTemporaryFile(suffix=Path(clean_w).suffix or ".bin", delete=False) as tf:
+                                tf.write(data)
+                                tmp_in = Path(tf.name)
+                            try:
+                                subprocess.run(
+                                    [ffmpeg_exe, "-y", "-loglevel", "error", "-i", str(tmp_in), "-ar", "44100", "-acodec", "pcm_s16le", str(out_wav_path)],
+                                    check=True,
+                                )
+                                pcm_written = True
+                            finally:
+                                tmp_in.unlink(missing_ok=True)
+                        except Exception:
+                            pcm_written = False
+                    if not pcm_written:
+                        # Fallback write raw data with explicit warning if non-PCM (e.g. ADPCM WAV)
+                        with open(out_wav_path, "wb") as f:
+                            f.write(data)
+                        self.warnings.append(
+                            f"Audio '{clean_w}' could not be transcoded to 16-bit PCM ({conv_err}); "
+                            "written raw — verify format before UEFN import."
+                        )
 
             clip_bytes = out_wav_path.stat().st_size
             clip_mb = clip_bytes / (1024 * 1024)
@@ -327,20 +334,62 @@ class UEFNAudioExporter:
                     f"Total exported audio ({total_mb:.2f} MB) exceeds {MAX_TOTAL_AUDIO_MB} MB recommended island budget."
                 )
 
-            self.converted_audio[clean_ref] = out_wav_path
+            self.converted_audio[cache_k] = out_wav_path
             return out_wav_path
         except Exception as e:
-            err = f"Failed extracting/converting audio {wave_path}: {e}"
+            err = f"Failed extracting/converting audio {clean_w}: {e}"
             logger.error(err)
             self.errors.append(err)
             return None
 
-    def process_ambient_entity(self, entity_data: dict[str, Any]) -> dict[str, Any]:
+    def extract_and_convert_sound(self, sound_ref: str) -> Optional[Path]:
         """
-        Process an ambient_generic or env_soundscape entity and record placement data.
+        Resolve a sound event, soundscape, or direct wave path, extract all referenced wave(s)
+        from VPKs/PakFile, validate/convert to uncompressed 16-bit PCM WAV, and return the primary WAV.
+        """
+        clean_ref = SOUND_PREFIX_RE.sub("", sound_ref).replace("\\", "/").strip().lower()
+        if not clean_ref:
+            return None
+
+        if clean_ref in self.converted_audio:
+            return self.converted_audio[clean_ref]
+
+        waves, _ = self.resolve_sound_waves(clean_ref)
+        if not waves:
+            msg = f"Sound event '{sound_ref}' has no wave entries."
+            if sound_ref not in self.missing_audio:
+                self.missing_audio.append(sound_ref)
+            self.warnings.append(msg)
+            return None
+
+        primary: Optional[Path] = None
+        for wave_path in waves:
+            out_wav = self._extract_single_wave(wave_path, sound_ref)
+            if primary is None and out_wav is not None:
+                primary = out_wav
+        if primary is not None:
+            self.converted_audio[clean_ref] = primary
+        return primary
+
+    def process_ambient_entity(
+        self,
+        entity_data: dict[str, Any],
+        soundscape_parents: Optional[dict[str, dict[str, Any]]] = None,
+        target_lookup: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """
+        Process an ambient_generic, env_soundscape, or env_soundscape_proxy entity and record placement data.
         """
         classname = entity_data.get("classname", "ambient_generic").lower()
+        parent_ent = None
+        if classname == "env_soundscape_proxy" and soundscape_parents:
+            main_name = str(entity_data.get("mainsoundscapename", "")).strip().lower()
+            if main_name:
+                parent_ent = soundscape_parents.get(main_name)
+
         sound_ref = entity_data.get("message", "") or entity_data.get("soundscape", "")
+        if not sound_ref and parent_ent:
+            sound_ref = parent_ent.get("soundscape", "")
         origin_raw = parse_vector_string(entity_data.get("origin", "0 0 0"))
 
         try:
@@ -348,7 +397,7 @@ class UEFNAudioExporter:
         except (TypeError, ValueError):
             radius_hu = 0.0
 
-        _, ev_entry = self.resolve_sound_waves(sound_ref)
+        waves, ev_entry = self.resolve_sound_waves(sound_ref)
         if radius_hu <= 0.0:
             if ev_entry and ev_entry.soundlevel in _SOUNDLEVEL_TO_HU:
                 radius_hu = _SOUNDLEVEL_TO_HU[ev_entry.soundlevel]
@@ -381,6 +430,29 @@ class UEFNAudioExporter:
         ue_radius = radius_hu * self.cm_per_hu * self.scale_multiplier
 
         converted_path = self.extract_and_convert_sound(sound_ref) if sound_ref else None
+        all_assets: list[str] = []
+        if sound_ref and waves:
+            for w in waves:
+                wp = SOUND_PREFIX_RE.sub("", w).replace("\\", "/").strip().lower()
+                if wp and not wp.startswith("sound/"):
+                    wp = "sound/" + wp
+                p = self.converted_audio.get(wp)
+                if p and p.stem not in all_assets:
+                    all_assets.append(p.stem)
+
+        sound_positions: dict[str, list[float]] = {}
+        pos_source = parent_ent or entity_data
+        if target_lookup and "soundscape" in classname:
+            for i in range(8):
+                slot_key = f"position{i}"
+                t_name = str(pos_source.get(slot_key, "")).strip().lower()
+                if t_name and t_name in target_lookup:
+                    t_orig = parse_vector_string(target_lookup[t_name].get("origin", "0 0 0"))
+                    sound_positions[slot_key] = source_to_unreal_position(
+                        t_orig,
+                        cm_per_hu=self.cm_per_hu,
+                        scale_multiplier=self.scale_multiplier,
+                    )
 
         vol = round(min(1.0, max(0.0, health_val / 10.0)), 2)
         if ev_entry:
@@ -392,6 +464,8 @@ class UEFNAudioExporter:
             "sound_reference": sound_ref,
             "converted_asset": converted_path.stem if converted_path else None,
             "converted_filename": converted_path.name if converted_path else None,
+            "soundscape_assets": all_assets,
+            "sound_positions": sound_positions,
             "location": ue_pos,
             "attenuation_radius": round(ue_radius, 2),
             "volume": vol,

@@ -107,6 +107,7 @@ GAMEPLAY_ENTITY_CLASSES = {
     "sky_camera",
     "water_lod_control",
     "light_environment",
+    "info_observer_point",
 }
 
 LIGHT_ENTITY_CLASSES = {
@@ -1301,6 +1302,16 @@ class UEFNExportPipeline:
 
     def _process_entities(self, entities: list[dict[str, Any]]) -> None:
         logger.info(f"Processing {len(entities)} map entities...")
+        soundscape_parents = {
+            str(e.get("targetname", "")).strip().lower(): e
+            for e in entities
+            if e.get("classname", "").lower() == "env_soundscape" and e.get("targetname")
+        }
+        target_lookup = {
+            str(e.get("targetname", "")).strip().lower(): e
+            for e in entities
+            if e.get("targetname")
+        }
 
         for n, ent in enumerate(entities):
             classname = ent.get("classname", "").lower()
@@ -1346,9 +1357,13 @@ class UEFNExportPipeline:
                         self.audio_exporter.extract_and_convert_sound(snd_val)
 
             # 3. Ambient Audio & Soundscape Entities
-            elif classname in ("ambient_generic", "env_soundscape"):
+            elif classname in ("ambient_generic", "env_soundscape", "env_soundscape_proxy"):
                 self.manifest_builder.expected_counts["audio_entities"] += 1
-                audio_spec = self.audio_exporter.process_ambient_entity(ent)
+                audio_spec = self.audio_exporter.process_ambient_entity(
+                    ent,
+                    soundscape_parents=soundscape_parents,
+                    target_lookup=target_lookup,
+                )
                 self.manifest_builder.exported_counts["audio_entities"] += 1
 
                 self.manifest_builder.add_actor(PlacedActorRecord(

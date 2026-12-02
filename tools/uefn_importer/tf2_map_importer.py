@@ -882,7 +882,7 @@ def _spawn_actors_in_batches(
                 rot = unreal.Rotator(pitch=float(rot_list[0]), yaw=float(rot_list[1]), roll=float(rot_list[2]))
                 scale = unreal.Vector(float(scale_list[0]), float(scale_list[1]), float(scale_list[2]))
 
-                is_audio = audio_spec is not None or ent_class in ("ambient_generic", "env_soundscape")
+                is_audio = audio_spec is not None or ent_class in ("ambient_generic", "env_soundscape", "env_soundscape_proxy")
                 is_light = ent_class in ("light", "light_spot")
                 if not asset_ref and not is_gameplay and not is_audio and not is_light:
                     skipped_no_asset.append(actor_name)

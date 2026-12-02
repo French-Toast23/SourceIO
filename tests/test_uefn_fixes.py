@@ -375,6 +375,51 @@ class TestPropRotationAndIdlePose(unittest.TestCase):
             )
         actor.static_mesh_component.set_cast_shadow.assert_called_with(False)
 
+    def test_detail_composite_mod2x_preserves_alpha_and_adds_contrast(self):
+        import numpy as np
+        from SourceIO.blender_bindings.uefn.texture_converter import apply_detail_composite
+
+        base = np.full((16, 16, 4), 200, dtype=np.uint8)
+        base[:, :, 3] = 180
+        detail = np.full((8, 8, 4), 128, dtype=np.uint8)
+        detail[:4, :, :3] = 64
+        detail[4:, :, :3] = 192
+        out = apply_detail_composite(base, detail, detail_scale=2.0, detail_blend_mode=0, detail_blend_factor=1.0)
+        self.assertEqual(out.shape, (16, 16, 4))
+        self.assertTrue(np.all(out[:, :, 3] == 180))
+        self.assertGreater(float(np.std(out[:, :, 0])), 10.0)
+
+    def test_soundscape_proxy_playrandom_and_observer_point(self):
+        from SourceIO.blender_bindings.uefn.audio_exporter import UEFNAudioExporter
+        from SourceIO.blender_bindings.uefn.export_pipeline import GAMEPLAY_ENTITY_CLASSES
+
+        self.assertIn("info_observer_point", GAMEPLAY_ENTITY_CLASSES)
+        with tempfile.TemporaryDirectory() as tmp:
+            cm = ContentManager()
+            ae = UEFNAudioExporter(cm, Path(tmp) / "Audio")
+            ae._parse_soundscape_kv1(
+                '''
+                "2fort.OutdoorPond"
+                {
+                    "playlooping" { "wave" "ambient/pondlife.wav" }
+                    "playrandom" { "rndwave" { "wave" "ambient_mp3/cow1.mp3" "wave" "ambient_mp3/bird1.mp3" } }
+                }
+                ''',
+                "soundscapes_test.txt",
+            )
+            waves, _ = ae.resolve_sound_waves("2fort.OutdoorPond")
+            self.assertEqual(waves, ["ambient/pondlife.wav", "ambient_mp3/cow1.mp3", "ambient_mp3/bird1.mp3"])
+            parent = {"classname": "env_soundscape", "targetname": "pond_main", "soundscape": "2fort.OutdoorPond", "position0": "target_pos0"}
+            proxy = {"classname": "env_soundscape_proxy", "mainsoundscapename": "pond_main", "origin": "100 0 0", "radius": "256"}
+            spec = ae.process_ambient_entity(
+                proxy,
+                soundscape_parents={"pond_main": parent},
+                target_lookup={"target_pos0": {"origin": "10 -20 30"}},
+            )
+            self.assertEqual(spec["sound_reference"], "2fort.OutdoorPond")
+            self.assertIn("position0", spec["sound_positions"])
+            self.assertEqual(spec["sound_positions"]["position0"], [19.05, 38.1, 57.15])
+
 
 if __name__ == "__main__":
     unittest.main()
