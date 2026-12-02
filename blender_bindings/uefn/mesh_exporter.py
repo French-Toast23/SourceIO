@@ -35,7 +35,7 @@ except ImportError:
 
 from SourceIO.library.utils.math_utilities import SOURCE1_HAMMER_UNIT_TO_METERS
 from SourceIO.logger import SourceLogMan
-from .coordinates import material_ue_name, sanitize_ue_name
+from .coordinates import material_ue_name, mesh_ue_name
 
 log_manager = SourceLogMan()
 logger = log_manager.get_logger("UEFN::MeshExporter")
@@ -47,7 +47,6 @@ TOOL_TEXTURE_PATTERNS = {
     "tools/toolsplayerclip",
     "tools/toolsskybox",
     "tools/tools2dskybox",
-    "tools/toolsblack",
     "tools/toolsareaportal",
     "tools/toolsoccluder",
     "tools/toolshint",
@@ -242,7 +241,7 @@ class UEFNMeshExporter:
             self.errors.append(f"Cannot export FBX for {model_name}: Blender (bpy) not available.")
             return None
 
-        safe_name = sanitize_ue_name(model_name, prefix="SM_")
+        safe_name = mesh_ue_name(model_name)
         if safe_name in self.exported_meshes:
             return self.exported_meshes[safe_name]
 
@@ -588,7 +587,7 @@ class UEFNMeshExporter:
         if not IN_BLENDER or brush_obj is None or brush_obj.type != "MESH":
             return None
 
-        safe_name = sanitize_ue_name(entity_name, prefix="SM_brush_")
+        safe_name = mesh_ue_name(entity_name, prefix="SM_brush_")
         if safe_name in self.exported_meshes:
             return self.exported_meshes[safe_name]
 

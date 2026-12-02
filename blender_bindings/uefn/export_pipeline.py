@@ -56,7 +56,9 @@ from .coordinates import (
     SOURCE1_HU_TO_CM,
     blender_euler_to_unreal_rotation,
     blender_to_unreal_position,
+    build_skin_slot_remap,
     material_ue_name,
+    mesh_ue_name,
     parse_vector_string,
     sanitize_ue_name,
     skybox_to_world_transform,
@@ -105,6 +107,11 @@ GAMEPLAY_ENTITY_CLASSES = {
     "sky_camera",
     "water_lod_control",
     "light_environment",
+}
+
+LIGHT_ENTITY_CLASSES = {
+    "light",
+    "light_spot",
 }
 
 PROP_ENTITY_CLASSES = {
@@ -184,6 +191,86 @@ def detect_tf2_game_dir() -> Optional[Path]:
     return None
 
 
+def _inverse_bilinear_st(pt: np.ndarray, quad_2d: np.ndarray) -> tuple[float, float]:
+    """Solve for bilinear parameters (s, t) of ``pt`` inside convex quad [q0, q1, q2, q3]."""
+    q0, q1, q2, q3 = quad_2d
+    e1 = q3 - q0
+    e2 = q1 - q0
+    e3 = q2 - q3 - q1 + q0
+    s, t = 0.5, 0.5
+    for _ in range(6):
+        f = q0 + s * e1 + t * e2 + (s * t) * e3 - pt
+        if float(f[0] * f[0] + f[1] * f[1]) < 1e-10:
+            break
+        j0 = e1 + t * e3
+        j1 = e2 + s * e3
+        det = float(j0[0] * j1[1] - j0[1] * j1[0])
+        if abs(det) < 1e-12:
+            break
+        s -= float(f[0] * j1[1] - f[1] * j1[0]) / det
+        t -= float(j0[0] * f[1] - j0[1] * f[0]) / det
+    return s, t
+
+
+def _clip_triangle_to_quad_2d(
+    tri_2d: np.ndarray,
+    tri_3d: np.ndarray,
+    quad_2d: np.ndarray,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Sutherland-Hodgman clip a 3D triangle projected to 2D against convex ``quad_2d``."""
+    area2 = 0.0
+    for i in range(4):
+        a = quad_2d[i]
+        b = quad_2d[(i + 1) % 4]
+        area2 += float(a[0] * b[1] - b[0] * a[1])
+    if abs(area2) < 1e-8:
+        return []
+    sign = 1.0 if area2 > 0.0 else -1.0
+
+    poly: list[tuple[np.ndarray, np.ndarray]] = [
+        (tri_2d[0].copy(), tri_3d[0].copy()),
+        (tri_2d[1].copy(), tri_3d[1].copy()),
+        (tri_2d[2].copy(), tri_3d[2].copy()),
+    ]
+    eps = 1e-4
+    for i in range(4):
+        a = quad_2d[i]
+        b = quad_2d[(i + 1) % 4]
+        ex = float(b[0] - a[0])
+        ey = float(b[1] - a[1])
+        next_poly: list[tuple[np.ndarray, np.ndarray]] = []
+        n_pts = len(poly)
+        if n_pts == 0:
+            return []
+        for idx in range(n_pts):
+            p2, p3 = poly[idx]
+            q2, q3 = poly[(idx + 1) % n_pts]
+            dp = sign * (ex * float(p2[1] - a[1]) - ey * float(p2[0] - a[0]))
+            dq = sign * (ex * float(q2[1] - a[1]) - ey * float(q2[0] - a[0]))
+            in_p = dp >= -eps
+            in_q = dq >= -eps
+            if in_p:
+                next_poly.append((p2, p3))
+                if not in_q:
+                    denom = dp - dq
+                    alpha = min(1.0, max(0.0, dp / denom)) if abs(denom) > 1e-12 else 0.0
+                    next_poly.append((p2 + alpha * (q2 - p2), p3 + alpha * (q3 - p3)))
+            elif in_q:
+                denom = dp - dq
+                alpha = min(1.0, max(0.0, dp / denom)) if abs(denom) > 1e-12 else 0.0
+                next_poly.append((p2 + alpha * (q2 - p2), p3 + alpha * (q3 - p3)))
+        poly = next_poly
+    return poly if len(poly) >= 3 else []
+
+
+def _overlay_quad_winding(dst_pos: np.ndarray, ov_normal: Any, base_idx: int) -> tuple[int, int, int, int]:
+    """Return quad vertex order whose geometric normal aligns with ``ov_normal``."""
+    cross_n = np.cross(dst_pos[1] - dst_pos[0], dst_pos[3] - dst_pos[0])
+    if float(np.dot(cross_n, np.asarray(ov_normal, dtype=np.float32))) >= 0.0:
+        return (base_idx, base_idx + 1, base_idx + 2, base_idx + 3)
+    return (base_idx, base_idx + 3, base_idx + 2, base_idx + 1)
+
+
 class UEFNExportOptions:
     def __init__(
         self,
@@ -208,6 +295,106 @@ class UEFNExportOptions:
         self.cm_per_hu = cm_per_hu
         self.scale_multiplier = scale_multiplier
         self.use_active_blender_scene = use_active_blender_scene
+
+
+def _quat_xyzw_to_mat4(pos: Any, quat_xyzw: Any, scale: float = 1.0) -> np.ndarray:
+    """Build a 4x4 homogeneous transform from translation and (x, y, z, w) quaternion."""
+    x, y, z, w = [float(v) for v in quat_xyzw]
+    n = (x * x + y * y + z * z + w * w) ** 0.5
+    if n < 1e-8:
+        rot = np.eye(3, dtype=np.float64)
+    else:
+        x, y, z, w = x / n, y / n, z / n, w / n
+        rot = np.array([
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),       2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w),       2.0 * (y * z + x * w),       1.0 - 2.0 * (x * x + y * y)],
+        ], dtype=np.float64)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot
+    mat[:3, 3] = [float(pos[0]) * scale, float(pos[1]) * scale, float(pos[2]) * scale]
+    return mat
+
+
+def compute_mdl_idle_skin_matrices(mdl: Any, scale: float = 1.0) -> dict[str, np.ndarray]:
+    """
+    Compute per-bone M_idle_pose @ inv(M_bind) skinning matrices for non-static MDLs.
+    Returns {} for static props (STUDIOHDR_FLAGS_STATIC_PROP = 0x10) or un-animated models.
+    """
+    if mdl is None or (int(getattr(mdl.header, "flags", 0)) & 0x10):
+        return {}
+    bones = getattr(mdl, "bones", None) or []
+    animations = getattr(mdl, "animations", None) or []
+    anim0 = animations[0] if animations else None
+    if not bones or not anim0:
+        return {}
+
+    bind_mats: list[np.ndarray] = []
+    pose_mats: list[np.ndarray] = []
+    skin_mats: dict[str, np.ndarray] = {}
+    for idx, bone in enumerate(bones):
+        m_loc_bind = _quat_xyzw_to_mat4(bone.position, bone.quat, scale=scale)
+        m_bind = (bind_mats[bone.parent_id] @ m_loc_bind) if bone.parent_id != -1 else m_loc_bind
+        bind_mats.append(m_bind)
+
+        tracks = anim0.get(bone.name)
+        if tracks is not None and len(tracks) > 0:
+            frame0 = tracks[0]
+            rot_q = frame0["rot"]
+            if float(np.linalg.norm(rot_q)) > 1e-6:
+                m_loc_pose = _quat_xyzw_to_mat4(frame0["pos"], rot_q, scale=scale)
+            else:
+                m_loc_pose = m_loc_bind
+        else:
+            m_loc_pose = m_loc_bind
+
+        m_pose = (pose_mats[bone.parent_id] @ m_loc_pose) if bone.parent_id != -1 else m_loc_pose
+        pose_mats.append(m_pose)
+        skin_mats[bone.name] = m_pose @ np.linalg.inv(m_bind)
+    return skin_mats
+
+
+def _apply_mdl_idle_pose_to_meshes(mesh_objs: list[Any], mdl: Any, scale: float) -> None:
+    """Bake non-static MDL idle animation frame 0 into Blender mesh vertices before FBX export."""
+    skin_mats = compute_mdl_idle_skin_matrices(mdl, scale=scale)
+    if not skin_mats:
+        return
+
+    from mathutils import Matrix
+
+    first_mat = next(iter(skin_mats.values()))
+    all_identity = all(np.allclose(m, np.eye(4), atol=1e-4) for m in skin_mats.values())
+    if all_identity:
+        return
+    all_rigid_same = all(np.allclose(m, first_mat, atol=1e-4) for m in skin_mats.values())
+
+    for obj in mesh_objs:
+        if obj is None or getattr(obj, "type", None) != "MESH":
+            continue
+        if all_rigid_same:
+            obj.data.transform(Matrix(first_mat.tolist()))
+            obj.data.update()
+            continue
+        vg_mats = {
+            vg.index: Matrix(skin_mats[vg.name].tolist())
+            for vg in obj.vertex_groups
+            if vg.name in skin_mats
+        }
+        if not vg_mats:
+            continue
+        for v in obj.data.vertices:
+            if not v.groups:
+                continue
+            acc = Vector((0.0, 0.0, 0.0))
+            tw = 0.0
+            for g in v.groups:
+                mat = vg_mats.get(g.group)
+                if mat is not None and g.weight > 0.0:
+                    acc += (mat @ v.co) * g.weight
+                    tw += g.weight
+            if tw > 1e-6:
+                v.co = acc / tw
+        obj.data.update()
 
 
 class UEFNExportPipeline:
@@ -326,10 +513,11 @@ class UEFNExportPipeline:
             logger.info("Parsing TF2 soundscripts & soundscapes...")
             self.audio_exporter.load_sound_manifest()
 
-        # 5. Extract sky_camera first so world/props can check 3D skybox membership
+        # 5. Extract sky_camera and fog controller first so world/props can check 3D skybox membership
         entity_lump: Optional[EntityLump] = bsp.get_lump("LUMP_ENTITIES")
         if entity_lump and entity_lump.entities:
             self._detect_sky_camera(entity_lump.entities)
+            self._detect_fog_controller(entity_lump.entities)
 
         # 6. Export World Geometry & Displacements (from Blender scene)
         if IN_BLENDER and map_collection is not None:
@@ -459,10 +647,26 @@ class UEFNExportPipeline:
                     "fog_color": ent.get("fogcolor", ""),
                     "fog_start": ent.get("fogstart", ""),
                     "fog_end": ent.get("fogend", ""),
+                    "fog_max_density": ent.get("fogmaxdensity", ""),
                     "note": (
                         "3D skybox meshes/props are tagged is_skybox=true. To display around the "
                         "level at 1:1 scale, scale actors by sky_scale and offset from sky_camera origin."
                     ),
+                }
+                break
+
+    def _detect_fog_controller(self, entities: list[dict[str, Any]]) -> None:
+        """Capture env_fog_controller atmospheric haze parameters for UEFN atmosphere setup."""
+        for ent in entities:
+            if str(ent.get("classname", "")).lower() == "env_fog_controller":
+                self.manifest_builder.fog_settings = {
+                    "fog_enable": str(ent.get("fogenable", "1")),
+                    "fog_color": str(ent.get("fogcolor", "")),
+                    "fog_color2": str(ent.get("fogcolor2", "")),
+                    "fog_start": str(ent.get("fogstart", "")),
+                    "fog_end": str(ent.get("fogend", "")),
+                    "fog_max_density": str(ent.get("fogmaxdensity", "")),
+                    "fog_blend": str(ent.get("fogblend", "0")),
                 }
                 break
 
@@ -604,6 +808,9 @@ class UEFNExportPipeline:
                     ent_data = dict(obj.get("entity_data", {}).get("entity", {}))
                     classname = ent_data.get("classname", type_col.name).lower()
                     targetname = ent_data.get("targetname") or obj.name
+                    rendermode = str(ent_data.get("rendermode", "0")).strip()
+                    renderamt = str(ent_data.get("renderamt", "255")).strip()
+                    is_krender_none = (rendermode == "10") or (rendermode != "0" and renderamt == "0")
 
                     # Compute world-space bounding box in Unreal cm
                     bbox_corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
@@ -655,6 +862,35 @@ class UEFNExportPipeline:
                             is_gameplay_entity=True,
                             bounds_cm=bounds_cm,
                         ))
+                        continue
+
+                    if is_krender_none:
+                        # Hidden VRAD area-light panels (e.g. rendermode=10 lights/white001 in spawns):
+                        # never render as white geometry; emit a soft interior fill light instead.
+                        has_light_mat = any(
+                            slot.material and "lights/" in get_material_source_path(slot.material).lower()
+                            for slot in obj.material_slots
+                        )
+                        if has_light_mat and not self._is_point_in_skybox([
+                            bounds_cm["center"][0] / (self.options.cm_per_hu * self.options.scale_multiplier),
+                            -bounds_cm["center"][1] / (self.options.cm_per_hu * self.options.scale_multiplier),
+                            bounds_cm["center"][2] / (self.options.cm_per_hu * self.options.scale_multiplier),
+                        ]):
+                            self.manifest_builder.add_actor(PlacedActorRecord(
+                                actor_name=f"TF2_vrad_light_{ent_data.get('hammerid', obj.name)}",
+                                asset_reference=None,
+                                location=bounds_cm["center"],
+                                rotation=[0.0, 0.0, 0.0],
+                                scale=[1.0, 1.0, 1.0],
+                                entity_class="light",
+                                source_entity_data={
+                                    "rgb": [235, 244, 255],
+                                    "brightness": 700.0,
+                                    "inner_cone": 0.0,
+                                    "outer_cone": 0.0,
+                                    "hammerid": ent_data.get("hammerid", ""),
+                                },
+                            ))
                         continue
 
                     self.manifest_builder.expected_counts["brush_entities"] += 1
@@ -722,9 +958,66 @@ class UEFNExportPipeline:
                     self._on_material_seen(mat_name)
             return
 
-        # Build Blender quad mesh per material or unified overlay mesh slightly offset along normal
+        # Build Blender mesh for overlays: drape/clip onto host displacement & brush triangles
+        face_lump = bsp.get_lump("LUMP_FACES")
+        plane_lump = bsp.get_lump("LUMP_PLANES")
+        vertex_lump = bsp.get_lump("LUMP_VERTICES")
+        edge_lump = bsp.get_lump("LUMP_EDGES")
+        surf_edge_lump = bsp.get_lump("LUMP_SURFEDGES")
+        disp_tris_cache: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+        brush_tris_cache: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+
+        def _get_disp_tris(face_id: int) -> list[tuple[np.ndarray, np.ndarray]]:
+            if face_id in disp_tris_cache:
+                return disp_tris_cache[face_id]
+            tris: list[tuple[np.ndarray, np.ndarray]] = []
+            disp_obj = bpy.data.objects.get(f"{self.map_name}_disp_{face_id}")
+            if disp_obj is not None and getattr(disp_obj, "type", None) == "MESH":
+                dm = disp_obj.data
+                dm.calc_loop_triangles()
+                inv_scale = 1.0 / self.blender_scale
+                verts_hu = np.array([v.co[:] for v in dm.vertices], dtype=np.float32) * inv_scale
+                for lt in dm.loop_triangles:
+                    tri_v = verts_hu[list(lt.vertices)]
+                    n_vec = np.cross(tri_v[1] - tri_v[0], tri_v[2] - tri_v[0])
+                    n_len = float(np.linalg.norm(n_vec))
+                    if n_len > 1e-6:
+                        tris.append((tri_v, n_vec / n_len))
+            disp_tris_cache[face_id] = tris
+            return tris
+
+        def _get_brush_tris(face_id: int) -> list[tuple[np.ndarray, np.ndarray]]:
+            if face_id in brush_tris_cache:
+                return brush_tris_cache[face_id]
+            tris: list[tuple[np.ndarray, np.ndarray]] = []
+            if (
+                face_lump is not None
+                and plane_lump is not None
+                and vertex_lump is not None
+                and edge_lump is not None
+                and surf_edge_lump is not None
+                and 0 <= face_id < len(face_lump.faces)
+            ):
+                f = face_lump.faces[face_id]
+                pn = np.asarray(plane_lump.planes[f.plane_index].normal, dtype=np.float32)
+                pn_len = float(np.linalg.norm(pn))
+                if pn_len > 1e-6 and f.edge_count >= 3:
+                    pn = pn / pn_len
+                    f_pts = []
+                    for k in range(f.first_edge, f.first_edge + f.edge_count):
+                        se = surf_edge_lump.surf_edges[k]
+                        edge = edge_lump.edges[abs(se)]
+                        f_pts.append(vertex_lump.vertices[edge[0] if se >= 0 else edge[1]])
+                    pts_arr = np.asarray(f_pts, dtype=np.float32)
+                    for k in range(1, len(pts_arr) - 1):
+                        tri_v = pts_arr[[0, k, k + 1]]
+                        if float(np.linalg.norm(np.cross(tri_v[1] - tri_v[0], tri_v[2] - tri_v[0]))) > 1e-4:
+                            tris.append((tri_v, pn))
+            brush_tris_cache[face_id] = tris
+            return tris
+
         verts: list[tuple[float, float, float]] = []
-        faces: list[tuple[int, int, int, int]] = []
+        faces: list[tuple[int, ...]] = []
         uvs: list[tuple[float, float]] = []
         mat_indices: list[int] = []
         mat_map: dict[str, int] = {}
@@ -746,16 +1039,94 @@ class UEFNExportPipeline:
                 bmat["full_path"] = mat_name
                 temp_mats.append(bmat)
 
-            dst_pos, dst_uv = ov.plane
-            # Offset by 0.25 HU along normal to avoid z-fighting against brush faces
-            offset = np.asarray(ov.normal, dtype=np.float32) * 0.25
-            base_idx = len(verts)
-            for p_idx in range(4):
-                pos_m = (dst_pos[p_idx] + offset) * self.blender_scale
-                verts.append((float(pos_m[0]), float(pos_m[1]), float(pos_m[2])))
-                uvs.append((float(dst_uv[p_idx][0]), 1.0 - float(dst_uv[p_idx][1])))
-            faces.append((base_idx, base_idx + 1, base_idx + 2, base_idx + 3))
-            mat_indices.append(mat_map[mat_name])
+            ov_norm = np.asarray(ov.normal, dtype=np.float32)
+            # Some overlays (e.g., 2Fort id=78) store an ov.normal nearly parallel to basis[0];
+            # fall back to the host face's plane normal when |ov.normal x b0| is degenerate.
+            b0_dir = np.asarray(ov.uv_points.T[2][:3], dtype=np.float32)
+            b0_len = float(np.linalg.norm(b0_dir))
+            if b0_len > 1e-6 and float(np.linalg.norm(np.cross(ov_norm, b0_dir / b0_len))) < 0.25:
+                if face_lump is not None and plane_lump is not None:
+                    best_n, best_c = ov_norm, float(np.linalg.norm(np.cross(ov_norm, b0_dir / b0_len)))
+                    for fid in ov.face_ids:
+                        if 0 <= fid < len(face_lump.faces):
+                            pn = np.asarray(plane_lump.planes[face_lump.faces[fid].plane_index].normal, dtype=np.float32)
+                            c = float(np.linalg.norm(np.cross(pn, b0_dir / b0_len)))
+                            if c > best_c:
+                                best_n, best_c = pn, c
+                    ov_norm = best_n
+            basis = ov.basis_for_normal(ov_norm)
+            dst_pos, dst_uv = ov.plane_for_normal(ov_norm)
+            quad_2d = ov.plane_points
+            origin_hu = np.asarray(ov.origin, dtype=np.float32)
+
+            host_tri_groups: list[tuple[list[tuple[np.ndarray, np.ndarray]], float]] = []
+            if face_lump is not None:
+                for fid in ov.face_ids:
+                    if 0 <= fid < len(face_lump.faces):
+                        if face_lump.faces[fid].disp_info_id >= 0:
+                            host_tri_groups.append((_get_disp_tris(int(fid)), 0.35))
+                        else:
+                            host_tri_groups.append((_get_brush_tris(int(fid)), 0.25))
+
+            draped_any = False
+            if any(tris for tris, _ in host_tri_groups):
+                u0, u1 = float(ov.u[0]), float(ov.u[1])
+                v0, v1 = float(ov.v[0]), float(ov.v[1])
+                q_min = quad_2d.min(axis=0)
+                q_max = quad_2d.max(axis=0)
+                for tris, n_offset in host_tri_groups:
+                    for tri_3d, tri_n in tris:
+                        if float(np.dot(tri_n, ov_norm)) < 0.1:
+                            continue
+                        rel = tri_3d - origin_hu
+                        tri_2d = np.column_stack((rel @ basis[0], rel @ basis[1]))
+                        if (
+                            float(tri_2d[:, 0].max()) < float(q_min[0]) - 0.5
+                            or float(tri_2d[:, 0].min()) > float(q_max[0]) + 0.5
+                            or float(tri_2d[:, 1].max()) < float(q_min[1]) - 0.5
+                            or float(tri_2d[:, 1].min()) > float(q_max[1]) + 0.5
+                        ):
+                            continue
+                        clipped = _clip_triangle_to_quad_2d(tri_2d, tri_3d, quad_2d)
+                        if len(clipped) < 3:
+                            continue
+                        base_idx = len(verts)
+                        offset_3d = tri_n * n_offset
+                        for p2, p3 in clipped:
+                            pos_m = (p3 + offset_3d) * self.blender_scale
+                            verts.append((float(pos_m[0]), float(pos_m[1]), float(pos_m[2])))
+                            s_param, t_param = _inverse_bilinear_st(p2, quad_2d)
+                            tu = u0 + s_param * (u1 - u0)
+                            tv = v0 + t_param * (v1 - v0)
+                            uvs.append((tu, 1.0 - tv))
+                        poly_n = np.cross(clipped[1][1] - clipped[0][1], clipped[2][1] - clipped[0][1])
+                        flip = float(np.dot(poly_n, tri_n)) < 0.0
+                        for k in range(1, len(clipped) - 1):
+                            if flip:
+                                faces.append((base_idx, base_idx + k + 1, base_idx + k))
+                            else:
+                                faces.append((base_idx, base_idx + k, base_idx + k + 1))
+                            mat_indices.append(mat_map[mat_name])
+                        draped_any = True
+
+            if not draped_any:
+                wall_n = np.cross(basis[0], basis[1])
+                wn_len = float(np.linalg.norm(wall_n))
+                if wn_len > 1e-6:
+                    wall_n = wall_n / wn_len
+                    if float(np.dot(wall_n, ov_norm)) < 0.0:
+                        wall_n = -wall_n
+                else:
+                    wall_n = ov_norm
+                # Offset by 0.25 HU along wall normal to avoid z-fighting against brush faces
+                offset = wall_n * 0.25
+                base_idx = len(verts)
+                for p_idx in range(4):
+                    pos_m = (dst_pos[p_idx] + offset) * self.blender_scale
+                    verts.append((float(pos_m[0]), float(pos_m[1]), float(pos_m[2])))
+                    uvs.append((float(dst_uv[p_idx][0]), 1.0 - float(dst_uv[p_idx][1])))
+                faces.append(_overlay_quad_winding(dst_pos, ov_norm, base_idx))
+                mat_indices.append(mat_map[mat_name])
 
         if not faces:
             return
@@ -834,7 +1205,7 @@ class UEFNExportPipeline:
             return None, []
 
         cache_key = f"{clean_model}:bg={bodygroup_val}"
-        safe_mesh_name = sanitize_ue_name(clean_model, prefix="SM_")
+        safe_mesh_name = mesh_ue_name(clean_model)
 
         if cache_key in self._mdl_skin_cache:
             return f"{safe_mesh_name}.fbx", self._mdl_skin_cache[cache_key]
@@ -894,6 +1265,10 @@ class UEFNExportPipeline:
                     skin_groups_ue.append(skin_ue)
             except Exception:
                 pass
+
+        # Bake idle pose (anim[0]) on skeletal / non-static MDLs so props align with Source hull & entity angles
+        if getattr(container, "mdl", None) is not None:
+            _apply_mdl_idle_pose_to_meshes(container.objects, container.mdl, self.blender_scale)
 
         # Export unique prop FBX
         mesh_info = self.mesh_exporter.export_unique_prop(
@@ -1012,6 +1387,57 @@ class UEFNExportPipeline:
                 ))
                 self.manifest_builder.exported_counts["overlays_decals"] += 1
 
+            # 4.5 Map Lighting Entities (light / light_spot)
+            elif classname in LIGHT_ENTITY_CLASSES:
+                origin_raw = parse_vector_string(ent.get("origin", "0 0 0"))
+                if self._is_point_in_skybox(origin_raw):
+                    continue
+                ue_loc = source_to_unreal_position(
+                    origin_raw, cm_per_hu=self.options.cm_per_hu, scale_multiplier=self.options.scale_multiplier
+                )
+                parts = str(ent.get("_light", "255 255 255 200")).split()
+                rgb = [max(0, min(255, int(float(parts[i])))) if i < len(parts) else 255 for i in range(3)]
+                try:
+                    brightness = max(10.0, float(parts[3])) if len(parts) > 3 else 200.0
+                except (TypeError, ValueError):
+                    brightness = 200.0
+
+                if classname == "light_spot":
+                    angles_raw = parse_vector_string(ent.get("angles", "0 0 0"))
+                    try:
+                        # Hammer light_spot 'pitch' overrides angles[0] using elevation sign (-90=down, +90=up)
+                        src_pitch = float(ent["pitch"]) if "pitch" in ent else float(angles_raw[0])
+                    except (TypeError, ValueError):
+                        src_pitch = float(angles_raw[0])
+                    ue_rot = [round(src_pitch, 4), round(-float(angles_raw[1]), 4), round(float(angles_raw[2]), 4)]
+                    try:
+                        inner = max(0.0, min(80.0, float(ent.get("_inner_cone", 20.0))))
+                    except (TypeError, ValueError):
+                        inner = 20.0
+                    try:
+                        outer = max(inner + 1.0, min(85.0, float(ent.get("_cone", 45.0))))
+                    except (TypeError, ValueError):
+                        outer = max(inner + 1.0, 45.0)
+                else:
+                    ue_rot = [0.0, 0.0, 0.0]
+                    inner, outer = 0.0, 0.0
+
+                self.manifest_builder.add_actor(PlacedActorRecord(
+                    actor_name=f"TF2_{sanitize_ue_name(targetname)}_{n}",
+                    asset_reference=None,
+                    location=ue_loc,
+                    rotation=ue_rot,
+                    scale=[1.0, 1.0, 1.0],
+                    entity_class=classname,
+                    source_entity_data={
+                        "rgb": rgb,
+                        "brightness": brightness,
+                        "inner_cone": inner,
+                        "outer_cone": outer,
+                        "hammerid": ent.get("hammerid", ""),
+                    },
+                ))
+
             # 5. Dynamic / Physics Props
             elif classname in PROP_ENTITY_CLASSES:
                 self.manifest_builder.expected_counts["dynamic_props"] += 1
@@ -1061,6 +1487,7 @@ class UEFNExportPipeline:
                     scale=ue_scale,
                     entity_class=classname,
                     material_overrides=mat_overrides,
+                    material_slot_remap=build_skin_slot_remap(skin_groups, skin_idx),
                     source_entity_data={**ent, "skin": skin_idx, "bodygroup": bodygroup},
                     tint_color=tint,
                     is_skybox=is_sky,
@@ -1117,6 +1544,7 @@ class UEFNExportPipeline:
                 scale=ue_scale,
                 entity_class="prop_static",
                 material_overrides=mat_overrides,
+                material_slot_remap=build_skin_slot_remap(skin_groups, skin_idx),
                 source_entity_data={
                     "model": model_name,
                     "skin": skin_idx,

@@ -132,6 +132,7 @@ class TextureConversionResult:
         converted_from_ssbump: bool = False,
         is_srgb: bool = True,
         has_alpha: bool = False,
+        has_soft_alpha: bool = False,
     ):
         self.source_path = source_path
         self.output_path = output_path
@@ -142,6 +143,7 @@ class TextureConversionResult:
         self.converted_from_ssbump = converted_from_ssbump
         self.is_srgb = is_srgb
         self.has_alpha = has_alpha
+        self.has_soft_alpha = has_soft_alpha
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,9 +181,35 @@ class UEFNTextureConverter:
         self.max_size = max_size
         self.export_format = export_format.upper()
         self.converted_cache: dict[str, TextureConversionResult] = {}
+        self._alpha_cache: dict[str, np.ndarray] = {}
         self.missing_textures: list[str] = []
         self.warnings: list[str] = []
         self.errors: list[str] = []
+
+    def solid_white_texture(self) -> Optional[TextureConversionResult]:
+        """
+        4x4 white texture for materials without a $basetexture (e.g. water), so the
+        instance shows its tint instead of the master's default engine texture.
+        """
+        cache_key = "builtin:white"
+        if cache_key in self.converted_cache:
+            return self.converted_cache[cache_key]
+        out_file = self.output_dir / "T_uefn_white_D.png"
+        pixels = np.full((4, 4, 4), 255, dtype=np.uint8)
+        try:
+            pylib_save_png(pixels.tobytes(), 4, 4, 4, str(out_file))
+        except Exception as e:
+            self.errors.append(f"Failed saving solid white texture to {out_file}: {e}")
+            return None
+        result = TextureConversionResult(
+            source_path=cache_key,
+            output_path=out_file,
+            texture_type="diffuse",
+            original_size=(4, 4),
+            final_size=(4, 4),
+        )
+        self.converted_cache[cache_key] = result
+        return result
 
     def convert_texture(
         self,
@@ -275,7 +303,21 @@ class UEFNTextureConverter:
             self.warnings.append(warning_msg)
             pixels = _resize_rgba_uint8(pixels, target_w, target_h)
 
-        has_alpha = bool(np.any(pixels[:, :, 3] < 255))
+        # Strip DXT/compression near-zero alpha floor (e.g. 3-11/255) on decals/signs
+        if texture_type == "diffuse" and pixels.ndim == 3 and pixels.shape[2] == 4:
+            alpha = pixels[:, :, 3]
+            border = np.concatenate([alpha[0, :], alpha[-1, :], alpha[:, 0], alpha[:, -1]])
+            if 0 < float(np.median(border)) <= 16 and int(alpha.max()) >= 128:
+                alpha = alpha.copy()
+                alpha[alpha <= 16] = 0
+                pixels[:, :, 3] = alpha
+
+        a_chan = pixels[:, :, 3]
+        has_alpha = bool(np.any(a_chan < 255))
+        has_soft_alpha = has_alpha and (
+            int(a_chan.max()) < 240
+            or float(np.mean((a_chan > 20) & (a_chan < 235))) > 0.08
+        )
 
         type_suffix = {
             "diffuse": "D",
@@ -288,6 +330,8 @@ class UEFNTextureConverter:
         ext = ".png" if self.export_format == "PNG" else ".tga"
         safe_name = f"{base_ue_name}_{type_suffix}{ext}"
         out_file = self.output_dir / safe_name
+        if has_alpha:
+            self._alpha_cache[str(out_file)] = np.ascontiguousarray(a_chan)
 
         try:
             if self.export_format == "TGA":
@@ -310,6 +354,49 @@ class UEFNTextureConverter:
             converted_from_ssbump=converted_ssbump,
             is_srgb=is_srgb,
             has_alpha=has_alpha,
+            has_soft_alpha=has_soft_alpha,
         )
         self.converted_cache[cache_key] = result
         return result
+
+    def extract_alpha_mask(self, source_png_path: Path, clean_src_path: str) -> Optional[TextureConversionResult]:
+        """Extract diffuse alpha channel into a linear grayscale mask PNG for $selfillum without requiring Pillow."""
+        cache_key = f"alpha_mask:{clean_src_path}"
+        if cache_key in self.converted_cache:
+            return self.converted_cache[cache_key]
+        a_chan = self._alpha_cache.get(str(source_png_path))
+        if a_chan is None:
+            if not source_png_path.exists() or not HAS_PIL:
+                return None
+            try:
+                with _PILImage.open(source_png_path) as im:
+                    if "A" not in im.getbands():
+                        return None
+                    a_chan = np.array(im.getchannel("A"), dtype=np.uint8)
+            except Exception as e:
+                logger.warn(f"Failed reading alpha selfillum mask from {source_png_path}: {e}")
+                return None
+        try:
+            h, w = int(a_chan.shape[0]), int(a_chan.shape[1])
+            base_ue_name = sanitize_ue_name(clean_src_path, prefix="T_", max_length=50)
+            out_file = self.output_dir / f"{base_ue_name}_selfillum_M.png"
+            rgba = np.empty((h, w, 4), dtype=np.uint8)
+            rgba[:, :, 0] = a_chan
+            rgba[:, :, 1] = a_chan
+            rgba[:, :, 2] = a_chan
+            rgba[:, :, 3] = 255
+            pylib_save_png(np.ascontiguousarray(rgba).tobytes(), w, h, 4, str(out_file))
+            res = TextureConversionResult(
+                source_path=clean_src_path,
+                output_path=out_file,
+                texture_type="mask",
+                original_size=(w, h),
+                final_size=(w, h),
+                is_srgb=False,
+                has_alpha=False,
+            )
+            self.converted_cache[cache_key] = res
+            return res
+        except Exception as e:
+            logger.warn(f"Failed saving alpha selfillum mask from {source_png_path}: {e}")
+            return None

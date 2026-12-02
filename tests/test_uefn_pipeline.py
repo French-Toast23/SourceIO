@@ -74,9 +74,9 @@ class TestUEFNCoordinates(unittest.TestCase):
 
     def test_rotation_conversion_and_blender_euler(self):
         ue_rot = source_to_unreal_rotation([15.0, 90.0, 30.0])
-        self.assertAlmostEqual(ue_rot[0], 15.0)
+        self.assertAlmostEqual(ue_rot[0], -15.0)
         self.assertAlmostEqual(ue_rot[1], -90.0)
-        self.assertAlmostEqual(ue_rot[2], -30.0)
+        self.assertAlmostEqual(ue_rot[2], 30.0)
 
         # SourceIO stores (Roll_X, Pitch_Y, Yaw_Z) in radians
         import math

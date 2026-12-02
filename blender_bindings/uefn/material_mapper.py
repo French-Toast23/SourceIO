@@ -135,6 +135,21 @@ class UEFNMaterialMapper:
             no_patch = _STRIP_PATCH_COORDS_RE.sub("", clean_path[:-4]) + ".vmt"
             if no_patch != clean_path:
                 file_buf = self.content_manager.find_file(TinyPath(no_patch))
+        if not file_buf and clean_path.count("/") == 1:
+            # Bare MDL material names (e.g. 'materials/hanging_ceiling_lamp.vmt') resolve under common prop dirs
+            stem_vmt = clean_path.split("/", 1)[1]
+            for prefix in (
+                "models/props_spytech",
+                "models/props_mining",
+                "models/props_2fort",
+                "models/props_farm",
+                "models/props_gameplay",
+            ):
+                cand = f"materials/{prefix}/{stem_vmt}"
+                file_buf = self.content_manager.find_file(TinyPath(cand))
+                if file_buf:
+                    clean_path = cand
+                    break
 
         if not file_buf:
             msg = f"VMT file not found: {clean_path}"
@@ -231,11 +246,16 @@ class UEFNMaterialMapper:
             master = "M_Master_Water"
             blend_mode = "Translucent"
         elif "unlit" in shader:
-            master = "M_Master_Unlit_Translucent" if blend_mode == "Translucent" else "M_Master_Unlit"
+            if additive:
+                master = "M_Master_Unlit_Additive"
+                blend_mode = "Additive"
+            else:
+                master = "M_Master_Unlit_Translucent" if blend_mode == "Translucent" else "M_Master_Unlit"
             shading_model = "Unlit"
         elif is_decal:
+            # Deferred masked shading prevents UE5 translucency volume sunlight leaks on shaded walls
             master = "M_Master_Decal"
-            blend_mode = "Translucent"
+            blend_mode = "Masked"
             shading_model = "DeferredDecal"
         elif "vertexlitgeneric" in shader:
             master = (
@@ -285,11 +305,15 @@ class UEFNMaterialMapper:
             spec.vectors["BaseColorTint"] = color_vec
 
         # 1. Base Diffuse Texture ($basetexture)
+        conv = None
         base_tex = vmt.get("$basetexture")
         if base_tex:
             conv = self.texture_converter.convert_texture(str(base_tex), "diffuse")
             if conv:
                 spec.textures["BaseColorTexture"] = conv.output_path.stem
+                if is_decal and getattr(conv, "has_soft_alpha", False):
+                    spec.master_material_name = "M_Master_Decal_Soft"
+                    spec.blend_mode = "Translucent"
             else:
                 spec.warnings.append(f"Failed converting $basetexture: {base_tex}")
 
@@ -324,7 +348,8 @@ class UEFNMaterialMapper:
 
         # 6. Self-Illumination ($selfillum)
         if vmt.get_int("$selfillum", 0):
-            spec.scalars["EmissiveStrength"] = 1.0
+            is_fixture = any(k in vmt_path.lower() for k in ("light", "lamp", "exit", "monitor", "bulb"))
+            spec.scalars["EmissiveStrength"] = 3.5 if is_fixture else 1.0
             illum_tint = _parse_vmt_color(vmt.get("$selfillumtint"))
             if illum_tint:
                 spec.vectors["EmissiveTint"] = illum_tint
@@ -333,9 +358,21 @@ class UEFNMaterialMapper:
                 conv_mask = self.texture_converter.convert_texture(str(selfillum_mask), "mask")
                 if conv_mask:
                     spec.textures["EmissiveMask"] = conv_mask.output_path.stem
+            elif conv is not None and conv.has_alpha and hasattr(self.texture_converter, "extract_alpha_mask"):
+                alpha_mask = self.texture_converter.extract_alpha_mask(conv.output_path, conv.source_path)
+                if alpha_mask:
+                    spec.textures["EmissiveMask"] = alpha_mask.output_path.stem
+            if "EmissiveMask" not in spec.textures and hasattr(self.texture_converter, "solid_white_texture"):
+                white_tex = self.texture_converter.solid_white_texture()
+                if white_tex is not None and isinstance(getattr(white_tex, "output_path", None), Path):
+                    spec.textures["EmissiveMask"] = white_tex.output_path.stem
 
         # 7. Phong / Specular / Envmap Settings
-        if vmt.get_int("$phong", 0):
+        if is_decal:
+            # Decals shouldn't catch grazing specular glare over translucent alpha fringes
+            spec.scalars["Roughness"] = 0.95
+            spec.scalars["Specular"] = 0.0
+        elif vmt.get_int("$phong", 0):
             phong_exponent = float(vmt.get_float("$phongexponent", 20.0))
             roughness = max(0.05, min(1.0, 1.0 - (phong_exponent / 150.0)))
             spec.scalars["Roughness"] = round(roughness, 3)
@@ -357,9 +394,21 @@ class UEFNMaterialMapper:
                 conv_water_n = self.texture_converter.convert_texture(str(normal_map), "normal")
                 if conv_water_n:
                     spec.textures["WaterNormalTexture"] = conv_water_n.output_path.stem
+                    spec.textures.setdefault("NormalTexture", conv_water_n.output_path.stem)
             fog_col = _parse_vmt_color(vmt.get("$fogcolor"))
             if fog_col:
                 spec.vectors["WaterFogColor"] = fog_col
+                if "BaseColorTint" not in spec.vectors:
+                    # VMT colors are gamma space; material vector parameters are linear
+                    spec.vectors["BaseColorTint"] = [round(c ** 2.2, 4) for c in fog_col[:3]] + [1.0]
+            if "BaseColorTexture" not in spec.textures:
+                white = self.texture_converter.solid_white_texture()
+                if white:
+                    spec.textures["BaseColorTexture"] = white.output_path.stem
+            # Override the matte default so water reads wet and reflective in UEFN
+            spec.scalars["Roughness"] = 0.06
+            spec.scalars["Specular"] = 0.90
+            spec.scalars["Opacity"] = 0.88 if fog_col else 0.72
             spec.scalars["WaterRefraction"] = 1.333
             warn_msg = (
                 "Water shader mapped to UEFN Translucent approximation. "

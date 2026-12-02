@@ -40,6 +40,10 @@ CM_TO_INCHES = 1.0 / 2.54
 
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9_]+")
 
+# Blender 4.2 truncates datablock names at 63 characters. A collision hull is named
+# "UCX_<mesh>_01" (mesh name + 7), so mesh names longer than 56 lose the match.
+MAX_MESH_NAME_LENGTH = 56
+
 
 def sanitize_ue_name(raw_path: str, prefix: str = "", max_length: int = 60) -> str:
     """
@@ -70,6 +74,25 @@ def sanitize_ue_name(raw_path: str, prefix: str = "", max_length: int = 60) -> s
         keep_len = max(8, max_length - len(digest) - 1)
         full_name = f"{full_name[:keep_len]}_{digest}"
     return full_name
+
+
+def mesh_ue_name(raw_path: str, prefix: str = "SM_") -> str:
+    """StaticMesh asset name short enough for its UCX_ collision object to survive in Blender."""
+    return sanitize_ue_name(raw_path, prefix=prefix, max_length=MAX_MESH_NAME_LENGTH)
+
+
+def build_skin_slot_remap(skin_groups: Sequence[Sequence[str]], skin_idx: int) -> dict[str, str]:
+    """
+    Map skin-0 material names to the names used by `skin_idx`, so the importer can
+    assign skins by FBX slot name instead of by slot position.
+    """
+    if not 0 < skin_idx < len(skin_groups):
+        return {}
+    remap: dict[str, str] = {}
+    for base, skinned in zip(skin_groups[0], skin_groups[skin_idx]):
+        if base != skinned:
+            remap.setdefault(base, skinned)
+    return remap
 
 
 def normalize_source_material_path(material_path: str) -> str:
@@ -148,16 +171,19 @@ def source_to_unreal_rotation(angles: Sequence[float]) -> list[float]:
     Convert Source Engine Euler angles (Pitch, Yaw, Roll) in degrees
     to Unreal Rotator (Pitch, Yaw, Roll) in degrees.
 
-    Source applies R_z(yaw) * R_y(pitch) * R_x(roll) in right-handed space.
-    Reflecting Y -> -Y negates Yaw (around Z) and Roll (around X), while preserving Pitch (around Y).
+    Source applies R_z(yaw) * R_y(pitch) * R_x(roll) in right-handed space (+X fwd, +Y left, +Z up)
+    where +pitch tilts nose down toward -Z and +roll tilts right wing down.
+    Unreal uses left-handed space (+X fwd, +Y right, +Z up) where +Pitch tilts nose up (+Z),
+    +Yaw turns right (+Y), and +Roll tilts right wing down (-Z around +Y).
+    Reflecting Y -> -Y yields exact matrix equivalence M_ue = S*M_src*S for (-pitch, -yaw, +roll).
     """
     if len(angles) < 3:
         raise ValueError(f"Angle vector must have at least 3 components, got {angles}")
     pitch, yaw, roll = float(angles[0]), float(angles[1]), float(angles[2])
     return [
-        round(_normalize_angle(pitch), 4),
+        round(_normalize_angle(-pitch), 4),
         round(_normalize_angle(-yaw), 4),
-        round(_normalize_angle(-roll), 4),
+        round(_normalize_angle(roll), 4),
     ]
 
 
@@ -169,9 +195,9 @@ def unreal_to_source_rotation(angles: Sequence[float]) -> list[float]:
         raise ValueError(f"Angle vector must have at least 3 components, got {angles}")
     pitch, yaw, roll = float(angles[0]), float(angles[1]), float(angles[2])
     return [
-        round(_normalize_angle(pitch), 4),
+        round(_normalize_angle(-pitch), 4),
         round(_normalize_angle(-yaw), 4),
-        round(_normalize_angle(-roll), 4),
+        round(_normalize_angle(roll), 4),
     ]
 
 

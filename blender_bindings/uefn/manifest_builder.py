@@ -37,6 +37,7 @@ class PlacedActorRecord:
         is_skybox: bool = False,
         audio_spec: Optional[dict[str, Any]] = None,
         bounds_cm: Optional[dict[str, list[float]]] = None,
+        material_slot_remap: Optional[dict[str, str]] = None,
     ):
         self.actor_name = actor_name
         self.asset_reference = asset_reference
@@ -52,6 +53,7 @@ class PlacedActorRecord:
         self.is_skybox = is_skybox
         self.audio_spec = audio_spec
         self.bounds_cm = bounds_cm
+        self.material_slot_remap = material_slot_remap
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -74,6 +76,8 @@ class PlacedActorRecord:
             data["audio_spec"] = self.audio_spec
         if self.bounds_cm:
             data["bounds_cm"] = self.bounds_cm
+        if self.material_slot_remap:
+            data["material_slot_remap"] = self.material_slot_remap
         return data
 
 
@@ -96,6 +100,7 @@ class UEFNManifestBuilder:
         self.placed_actors: list[PlacedActorRecord] = []
         self.gameplay_entities: list[dict[str, Any]] = []
         self.sky_camera_info: Optional[dict[str, Any]] = None
+        self.fog_settings: Optional[dict[str, Any]] = None
         self.missing_assets: list[dict[str, str]] = []
         self.fallback_assets: list[dict[str, str]] = []
         self.budget_warnings: list[str] = []
@@ -171,6 +176,7 @@ class UEFNManifestBuilder:
                 "SkyAtmosphere, SkyLight, and World Partition HLODs."
             ),
             "sky_camera": self.sky_camera_info,
+            "fog_settings": self.fog_settings,
             "counts": {
                 "total_actors": len(self.placed_actors),
                 "gameplay_entities": len(self.gameplay_entities),
